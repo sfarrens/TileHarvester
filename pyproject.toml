@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tileharvester"
+version = "0.1.0"
+description = "Download and manage Euclid DR1 catalogue tiles via TAP"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["euclid", "astronomy", "weak-lensing", "tap", "catalogue"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Astronomy",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "astropy>=6.0",
+    "astroquery>=0.4.7",
+    "pyarrow>=15.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov",
+    "ruff",
+]
+
+[project.scripts]
+tileharvester        = "tileharvester._cli:main"
+th-csv-to-tile-list  = "tileharvester._utils:main"
+
+[project.urls]
+Repository    = "https://github.com/sfarrens/TileHarvester"
+"Bug Tracker" = "https://github.com/sfarrens/TileHarvester/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"tileharvester" = ["data/**/*"]
+
+[tool.ruff]
+line-length = 99
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
