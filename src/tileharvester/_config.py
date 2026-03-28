@@ -79,6 +79,11 @@ class DownloadConfig:
         return self.output_root / "download_progress.html"
 
     @property
+    def progress_data_path(self) -> Path:
+        """``<output_root>/download_progress.json`` — polled by the HTML page for live updates."""
+        return self.output_root / "download_progress.json"
+
+    @property
     def run_log_path(self) -> Path:
         """``<output_root>/run_log.json``"""
         return self.output_root / "run_log.json"

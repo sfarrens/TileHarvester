@@ -2,7 +2,6 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-${refresh_meta}
 <title>Euclid DR1 — Download Progress</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -19,7 +18,7 @@ ${refresh_meta}
   .bar-bg { background: #21262d; border-radius: 6px; height: 10px;
             margin-bottom: 20px; overflow: hidden; }
   .bar-fg { background: linear-gradient(90deg,#238636,#2ea043); height: 10px;
-            width: ${pct}%; transition: width .6s ease; }
+            transition: width .6s ease; }
   /* Tabs */
   .tab-nav { display: flex; gap: 0; border-bottom: 1px solid #30363d;
              margin-bottom: 18px; }
@@ -28,7 +27,7 @@ ${refresh_meta}
              padding: 8px 20px; margin-bottom: -1px; transition: color .15s; }
   .tab-btn:hover { color: #c9d1d9; }
   .tab-btn.active { border-bottom-color: #1f6feb; color: #e6edf3; }
-  /* Controls (tiles tab) */
+  /* Controls */
   .controls { display: flex; align-items: center; justify-content: space-between;
               flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -67,19 +66,19 @@ ${refresh_meta}
 <body>
 <h1>Euclid DR1 — Download Progress</h1>
 <div class="sub">
-  Started ${start_time_str} &nbsp;·&nbsp; elapsed ${elapsed}${finished_badge}
+  Started ${start_time_str} &nbsp;·&nbsp; elapsed <span id="elapsed-text">${elapsed}</span><span id="finished-badge">${finished_badge}</span>
 </div>
 <div class="stats">
-  <div class="stat"><div class="val">${n_total}</div><div class="lbl">Total</div></div>
-  <div class="stat"><div class="val" style="color:#22c55e">${n_completed}</div><div class="lbl">Completed</div></div>
-  <div class="stat"><div class="val" style="color:#f59e0b">${n_active}</div><div class="lbl">Active</div></div>
-  <div class="stat"><div class="val" style="color:#ef4444">${n_failed}</div><div class="lbl">Failed</div></div>
-  <div class="stat"><div class="val" style="color:#6b7280">${n_skipped}</div><div class="lbl">Skipped</div></div>
-  <div class="stat"><div class="val">${pct}%</div><div class="lbl">Progress</div></div>
-  <div class="stat"><div class="val" style="color:#60a5fa">${total_size}</div><div class="lbl">Downloaded</div></div>
-  <div class="stat"><div class="val" style="color:#a78bfa">${avg_query_time}</div><div class="lbl">Avg Query</div></div>
+  <div class="stat"><div class="val" id="stat-total">${n_total}</div><div class="lbl">Total</div></div>
+  <div class="stat"><div class="val" style="color:#22c55e" id="stat-completed">${n_completed}</div><div class="lbl">Completed</div></div>
+  <div class="stat"><div class="val" style="color:#f59e0b" id="stat-active">${n_active}</div><div class="lbl">Active</div></div>
+  <div class="stat"><div class="val" style="color:#ef4444" id="stat-failed">${n_failed}</div><div class="lbl">Failed</div></div>
+  <div class="stat"><div class="val" style="color:#6b7280" id="stat-skipped">${n_skipped}</div><div class="lbl">Skipped</div></div>
+  <div class="stat"><div class="val" id="stat-pct">${pct}%</div><div class="lbl">Progress</div></div>
+  <div class="stat"><div class="val" style="color:#60a5fa" id="stat-size">${total_size}</div><div class="lbl">Downloaded</div></div>
+  <div class="stat"><div class="val" style="color:#a78bfa" id="stat-avg-query">${avg_query_time}</div><div class="lbl">Avg Query</div></div>
 </div>
-<div class="bar-bg"><div class="bar-fg"></div></div>
+<div class="bar-bg"><div class="bar-fg" id="bar-fg" style="width:${pct}%"></div></div>
 
 <nav class="tab-nav">
   <button class="tab-btn" data-tab="tiles">Tiles</button>
@@ -128,6 +127,7 @@ ${refresh_meta}
   <table id="run-log-table">
     <thead><tr>
       <th>Started</th>
+      <th>Status</th>
       <th style="text-align:right">Runtime</th>
       <th style="text-align:right">Env</th>
       <th style="text-align:right">Requested</th>
@@ -139,7 +139,7 @@ ${refresh_meta}
       <th style="text-align:right">Config</th>
       <th style="text-align:right">Avg Query</th>
     </tr></thead>
-    <tbody>${log_html}</tbody>
+    <tbody id="log-body">${log_html}</tbody>
   </table>
 </div>
 
@@ -156,9 +156,8 @@ ${refresh_meta}
   // ---------------------------------------------------------------------------
   // Tab switching
   // ---------------------------------------------------------------------------
-  var curTab = load('edr1_tab', 'tiles');
-
-  var tabBtns   = Array.prototype.slice.call(document.querySelectorAll('.tab-btn'));
+  var curTab  = load('edr1_tab', 'tiles');
+  var tabBtns = Array.prototype.slice.call(document.querySelectorAll('.tab-btn'));
   var tabPanels = Array.prototype.slice.call(document.querySelectorAll('.tab-panel'));
 
   function showTab(name) {
@@ -186,7 +185,6 @@ ${refresh_meta}
   var pageSize  = parseInt(load('edr1_pageSize', '50'), 10);
   var curPage   = parseInt(load('edr1_page',     '1'),  10);
 
-  // Restore filter button state
   var activeBtn = document.querySelector('.filter-btn[data-filter="' + curFilter + '"]');
   if (activeBtn) {
     document.querySelectorAll('.filter-btn').forEach(function (b) { b.classList.remove('active'); });
@@ -222,7 +220,7 @@ ${refresh_meta}
     } else if (ps === 0) {
       info.textContent = 'all ' + total;
     } else {
-      info.textContent = (start + 1) + '–' + end + ' of ' + total;
+      info.textContent = (start + 1) + '\u2013' + end + ' of ' + total;
     }
 
     document.getElementById('prev-btn').disabled = (curPage <= 1 || ps === 0);
@@ -259,6 +257,48 @@ ${refresh_meta}
   });
 
   render();
+
+  // ---------------------------------------------------------------------------
+  // Live updates via JSON polling (no page reload)
+  // ---------------------------------------------------------------------------
+  function updatePage(d) {
+    document.getElementById('elapsed-text').textContent   = d.elapsed;
+    document.getElementById('finished-badge').innerHTML   = d.finished_badge;
+    document.getElementById('stat-completed').textContent = d.n_completed;
+    document.getElementById('stat-active').textContent    = d.n_active;
+    document.getElementById('stat-failed').textContent    = d.n_failed;
+    document.getElementById('stat-skipped').textContent   = d.n_skipped;
+    document.getElementById('stat-pct').textContent       = d.pct + '%';
+    document.getElementById('stat-size').textContent      = d.total_size;
+    document.getElementById('stat-avg-query').textContent = d.avg_query_time;
+    document.getElementById('bar-fg').style.width         = d.pct + '%';
+
+    document.getElementById('tile-body').innerHTML = d.rows_html;
+    allRows = Array.prototype.slice.call(document.querySelectorAll('#tile-body tr'));
+    render();
+
+    document.getElementById('log-body').innerHTML = d.log_html;
+
+    if (d.finished && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  var pollTimer = null;
+  if (!${finished_int}) {
+    // Attempt live DOM updates via JSON fetch (works when served over HTTP).
+    pollTimer = setInterval(function () {
+      fetch('download_progress.json?_=' + Date.now())
+        .then(function (r) { return r.json(); })
+        .then(updatePage)
+        .catch(function () {});
+    }, 15000);
+
+    // Guaranteed full-page reload every 30 seconds — works on file:// where
+    // fetch() is blocked by the browser's security policy.
+    setInterval(function () { location.reload(); }, 30000);
+  }
 }());
 </script>
 </body></html>

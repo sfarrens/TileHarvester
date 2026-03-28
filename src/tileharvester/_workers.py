@@ -139,8 +139,11 @@ def download_tile(
         with session.manifest_lock:
             if session.progress is not None:
                 session.progress[tile_index] = {"status": status, **kwargs}
-                write_progress_html(cfg, session.all_tiles, session.progress,
-                                    session.start_time)
+                snapshot = dict(session.progress)
+            else:
+                snapshot = None
+        if snapshot is not None:
+            write_progress_html(cfg, session.all_tiles, snapshot, session.start_time)
 
     if saved_job_id:
         print(f"  Reusing job {saved_job_id} for tile {tile_index}; "
@@ -240,8 +243,11 @@ def download_batch(
             if session.progress is not None:
                 for t in tile_indices:
                     session.progress[t] = {"status": status, **kwargs}
-                write_progress_html(cfg, session.all_tiles, session.progress,
-                                    session.start_time)
+                snapshot = dict(session.progress)
+            else:
+                snapshot = None
+        if snapshot is not None:
+            write_progress_html(cfg, session.all_tiles, snapshot, session.start_time)
 
     if saved_job_id:
         print(f"  Reusing job {saved_job_id} for batch of "

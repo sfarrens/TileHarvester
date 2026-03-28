@@ -19,7 +19,7 @@ from urllib.parse import urlencode
 import astropy.table
 from astroquery.esa.euclid.core import EuclidClass
 
-from ._exceptions import JobFailed, JobTimedOut
+from ._exceptions import JobFailed, JobTimedOut, QuotaExceeded
 from ._query import TILES_QUERY
 
 
@@ -167,6 +167,70 @@ def _submit_job_direct(euclid: EuclidClass, query: str, job_name: str) -> str:
 # Result polling and fetch
 # ---------------------------------------------------------------------------
 
+def get_job_phase(conn, job_id: str) -> str:
+    """Return the current UWS phase of a job as an uppercase string.
+
+    Parameters
+    ----------
+    conn : object
+        The low-level TAP connection handler.
+    job_id : str
+        Server-assigned job ID.
+
+    Returns
+    -------
+    str
+        One of ``"PENDING"``, ``"QUEUED"``, ``"EXECUTING"``, ``"COMPLETED"``,
+        ``"ERROR"``, ``"ABORTED"``, ``"UNKNOWN"``, or ``"UNREACHABLE"`` if the
+        server could not be contacted.
+    """
+    for attempt in range(3):
+        try:
+            response = conn.execute_tapget(f"async/{job_id}/phase")
+            return response.read().decode("utf-8").strip().upper()
+        except Exception:
+            if attempt < 2:
+                time.sleep(5 * (attempt + 1))   # 5 s, then 10 s
+    return "UNREACHABLE"
+
+
+def _fetch_job_error(conn, job_id: str) -> str:
+    """Retrieve the error message from a failed UWS job.
+
+    Tries the ``async/{job_id}/error`` endpoint first, then falls back to
+    parsing ``<uws:message>`` from the full job XML.
+
+    Parameters
+    ----------
+    conn : object
+        The low-level TAP connection handler.
+    job_id : str
+        Server-assigned job ID.
+
+    Returns
+    -------
+    str
+        Error text, or an empty string if it cannot be retrieved.
+    """
+    try:
+        response = conn.execute_tapget(f"async/{job_id}/error")
+        text = response.read().decode("utf-8", errors="replace").strip()
+        if text:
+            return text
+    except Exception:
+        pass
+    try:
+        response = conn.execute_tapget(f"async/{job_id}")
+        root     = ET.fromstring(response.read())
+        for elem in root.iter():
+            tag = elem.tag.split("}")[-1] if "}" in elem.tag else elem.tag
+            if tag == "message" and elem.text:
+                return elem.text.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _fetch_job_timing(conn, job_id: str) -> dict:
     """Retrieve start/end timestamps from the UWS job record.
 
@@ -280,7 +344,17 @@ def _wait_and_fetch(
         if phase == "COMPLETED":
             break
         if phase in ("ERROR", "ABORTED", "UNKNOWN"):
-            raise JobFailed(f"Job {job_id} ended with phase {phase}")
+            error_msg = _fetch_job_error(conn, job_id) if phase == "ERROR" else ""
+            if "quota" in error_msg.lower():
+                raise QuotaExceeded(
+                    f"Job {job_id} failed: server filesystem quota exceeded.\n"
+                    f"Free up storage on the ESA SAS server and re-run to resume.\n"
+                    f"Server message: {error_msg}"
+                )
+            raise JobFailed(
+                f"Job {job_id} ended with phase {phase}"
+                + (f": {error_msg}" if error_msg else "")
+            )
         time.sleep(poll_interval)
 
     # Fetch results with retry.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import string
 import sys
 from datetime import datetime, timezone
@@ -72,7 +73,6 @@ def write_progress_html(
 
     elapsed = str(datetime.now(timezone.utc) - start_time).split(".")[0]
 
-    refresh_meta   = "" if finished else '<meta http-equiv="refresh" content="3">'
     finished_badge = (" &nbsp;·&nbsp; <strong style='color:#22c55e'>complete</strong>"
                       if finished else "")
 
@@ -98,16 +98,26 @@ def write_progress_html(
         )
 
     # Build run log rows (newest first).
+    _RUN_STATUS_STYLE = {
+        "completed": "background:#238636;color:#fff",
+        "running":   "background:#1f6feb;color:#fff",
+        "crashed":   "background:#d97706;color:#fff",
+        "failed":    "background:#b91c1c;color:#fff",
+    }
     log_rows: list[str] = []
     if cfg.run_log_path.exists():
         try:
             for e in reversed(json.loads(cfg.run_log_path.read_text())):
-                n_fail     = e.get("tiles_failed", 0)
-                fail_style = ' style="color:#ef4444"' if n_fail else ""
+                n_fail       = e.get("tiles_failed", 0)
+                fail_style   = ' style="color:#ef4444"' if n_fail else ""
                 total_rows_str = f"{e['total_rows']:,}" if "total_rows" in e else "—"
+                run_status   = e.get("status", "completed")
+                status_style = _RUN_STATUS_STYLE.get(run_status,
+                                                      "background:#374151;color:#9ca3af")
                 log_rows.append(
                     f"<tr>"
                     f'<td class="mono small">{e.get("run_started_at", "—")}</td>'
+                    f'<td><span class="badge" style="{status_style}">{run_status}</span></td>'
                     f'<td class="num">{e.get("runtime", "—")}</td>'
                     f'<td class="num">{e.get("environment", "—")}</td>'
                     f'<td class="num">{e.get("tiles_requested", "—")}</td>'
@@ -125,16 +135,36 @@ def write_progress_html(
     log_html = (
         "".join(log_rows)
         if log_rows
-        else '<tr><td colspan="11" class="empty-msg">No runs recorded yet.</td></tr>'
+        else '<tr><td colspan="12" class="empty-msg">No runs recorded yet.</td></tr>'
     )
+
+    rows_html = "".join(rows)
+
+    # Write JSON data file — polled by the page JS for live updates.
+    data = {
+        "finished":      finished,
+        "pct":           pct,
+        "n_total":       n_total,
+        "n_completed":   n_completed,
+        "n_active":      n_active,
+        "n_failed":      n_failed,
+        "n_skipped":     n_skipped,
+        "total_size":    total_size,
+        "avg_query_time": avg_query_time,
+        "elapsed":       elapsed,
+        "finished_badge": finished_badge,
+        "rows_html":     rows_html,
+        "log_html":      log_html,
+    }
+    cfg.progress_data_path.write_text(json.dumps(data))
 
     template = string.Template(cfg.progress_template_path.read_text())
     html = template.substitute(
-        refresh_meta   = refresh_meta,
         pct            = pct,
         start_time_str = start_time.strftime("%Y-%m-%d %H:%M:%S UTC"),
         elapsed        = elapsed,
         finished_badge = finished_badge,
+        finished_int   = int(finished),
         n_total        = n_total,
         n_completed    = n_completed,
         n_active       = n_active,
@@ -142,28 +172,117 @@ def write_progress_html(
         n_skipped      = n_skipped,
         total_size     = total_size,
         avg_query_time = avg_query_time,
-        rows_html      = "".join(rows),
+        rows_html      = rows_html,
         log_html       = log_html,
     )
     cfg.progress_path.write_text(html)
 
 
-def append_run_log(cfg: DownloadConfig, entry: dict) -> None:
-    """Append a run-summary entry to the JSON run log file.
+def _is_pid_running(pid: int) -> bool:
+    """Return True if a process with *pid* exists on this machine."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True   # process exists but we can't signal it
 
-    The log is a JSON array at ``cfg.run_log_path``.  Each element records
-    the configuration and outcome of one ``tileharvester`` invocation.
+
+def mark_crashed_runs(cfg: DownloadConfig) -> int:
+    """Scan the run log and mark stale ``"running"`` entries as ``"crashed"``.
+
+    An entry is stale when its ``pid`` field refers to a process that is no
+    longer alive.  Call this at the start of each new download run so the
+    HTML progress page and run log accurately reflect past failures.
+
+    Parameters
+    ----------
+    cfg : DownloadConfig
+        Runtime configuration (used for the run log path).
+
+    Returns
+    -------
+    int
+        Number of entries updated.
+    """
+    if not cfg.run_log_path.exists():
+        return 0
+    try:
+        entries = json.loads(cfg.run_log_path.read_text())
+    except Exception:
+        return 0
+    n_marked = 0
+    for e in entries:
+        if e.get("status") == "running":
+            pid = e.get("pid")
+            if pid is None or not _is_pid_running(pid):
+                e["status"] = "crashed"
+                n_marked += 1
+    if n_marked:
+        tmp = cfg.run_log_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(entries, indent=2))
+        tmp.replace(cfg.run_log_path)
+    return n_marked
+
+
+def open_run_log(cfg: DownloadConfig, entry: dict) -> str:
+    """Append an initial ``"running"`` entry and return its ``run_started_at`` key.
+
+    Write this entry immediately at the start of a download so the record
+    survives if the process crashes before completion.
 
     Parameters
     ----------
     cfg : DownloadConfig
         Runtime configuration (used for the run log path).
     entry : dict
-        Run summary dict to append (must be JSON-serialisable).
+        Initial run entry (must include ``"run_started_at"`` and
+        ``"status": "running"``).
+
+    Returns
+    -------
+    str
+        The ``run_started_at`` value, used as the key for
+        :func:`update_run_log`.
     """
     if cfg.run_log_path.exists():
-        entries = json.loads(cfg.run_log_path.read_text())
+        try:
+            entries = json.loads(cfg.run_log_path.read_text())
+        except Exception:
+            entries = []
     else:
         entries = []
     entries.append(entry)
-    cfg.run_log_path.write_text(json.dumps(entries, indent=2))
+    tmp = cfg.run_log_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entries, indent=2))
+    tmp.replace(cfg.run_log_path)
+    return entry["run_started_at"]
+
+
+def update_run_log(cfg: DownloadConfig, run_started_at: str, updates: dict) -> None:
+    """Find the log entry matching *run_started_at* and apply *updates* to it.
+
+    Parameters
+    ----------
+    cfg : DownloadConfig
+        Runtime configuration (used for the run log path).
+    run_started_at : str
+        ISO timestamp written by :func:`open_run_log` — identifies the entry.
+    updates : dict
+        Fields to merge into the matched entry (e.g. ``status``, runtime
+        stats, tile counts).
+    """
+    if not cfg.run_log_path.exists():
+        return
+    try:
+        entries = json.loads(cfg.run_log_path.read_text())
+    except Exception:
+        return
+    for e in entries:
+        if e.get("run_started_at") == run_started_at:
+            e.update(updates)
+            break
+    tmp = cfg.run_log_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entries, indent=2))
+    tmp.replace(cfg.run_log_path)

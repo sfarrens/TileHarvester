@@ -64,7 +64,9 @@ def save_manifest(manifest: dict, manifest_path: Path) -> None:
     manifest_path : Path
         Destination path.
     """
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    tmp = manifest_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    tmp.replace(manifest_path)
 
 
 def already_downloaded(tiles_dir: Path) -> set[int]:
@@ -140,22 +142,30 @@ def verify_manifest(
             if verbose:
                 print(f"  PENDING   tile {tile_id}  job_id={entry.get('job_id')}")
             continue
-        path = tiles_dir / entry["filename"]
+        filename = entry.get("filename")
+        if not filename:
+            counts["missing"] += 1
+            if verbose:
+                print(f"  MISSING   tile {tile_id}  (no filename in manifest)")
+            continue
+        path = tiles_dir / filename
         if not path.exists():
             counts["missing"] += 1
             if verbose:
-                print(f"  MISSING   tile {tile_id}  ({entry['filename']})")
+                print(f"  MISSING   tile {tile_id}  ({filename})")
             continue
-        actual = sha256(path)
-        if actual == entry["sha256"]:
+        actual     = sha256(path)
+        stored_sha = entry.get("sha256", "")
+        if actual == stored_sha:
             counts["ok"] += 1
             if verbose:
-                print(f"  OK        tile {tile_id}  downloaded {entry['downloaded_at']}")
+                print(f"  OK        tile {tile_id}  "
+                      f"downloaded {entry.get('downloaded_at', '—')}")
         else:
             counts["changed"] += 1
             if verbose:
                 print(f"  CHANGED   tile {tile_id}  "
-                      f"expected {entry['sha256'][:12]}…  got {actual[:12]}…")
+                      f"expected {stored_sha[:12]}…  got {actual[:12]}…")
 
     total = len(items)
     rows = [
