@@ -2,7 +2,7 @@
 
 Download and manage Euclid DR1 weak lensing catalogue tiles via the ESA TAP service.
 
-Each tile is saved as an individual Parquet file, making the output directory a partitioned dataset that can be queried directly with PyArrow, Polars, or Dask — no merge step needed.
+Each tile is saved as an individual Parquet file. The output directory is a partitioned dataset that can be queried directly with PyArrow, Polars, or Dask — no merge step needed.
 
 ## Installation
 
@@ -10,25 +10,26 @@ Each tile is saved as an individual Parquet file, making the output directory a 
 pip install .
 ```
 
-Requires Python 3.11+ and an ESA account with access to the Euclid IDR TAP service.
+Requires Python 3.11+ and an ESA account with access to the Euclid TAP service.
 
 ## Quick start
 
 ```bash
-# Download all tiles (prompts for ESA credentials)
+# Download all tiles (prompts for ESA credentials once)
 tileharvester
 
 # Download tiles from a JSON list
 tileharvester --tile-list config/my_tiles.json
 
-# Adjust parallelism
-tileharvester --workers 8
-
-# Batch multiple tiles into one TAP job (faster for large regions)
+# Increase parallelism; batch multiple tiles into one TAP job
 tileharvester --workers 8 --batch-size 10
+
+# Check whether a download is already running
+tileharvester --status
 ```
 
-Output is written to `output/tiles/tile_<index>.parquet` relative to your working directory. A live HTML progress page is written to `output/download_progress.html`.
+Output lands in `output/tiles/tile_<index>.parquet` relative to your working directory.
+A live HTML progress page is written to `output/download_progress.html` and refreshes automatically.
 
 ## Reading the data
 
@@ -41,29 +42,26 @@ table = data.to_table(columns=["she_lensmc_ra", "she_lensmc_dec", "she_lensmc_we
 
 ## All options
 
-```
-tileharvester [OPTIONS]
-```
-
 | Option | Default | Description |
 |---|---|---|
 | `--workers N` | 4 | Parallel download workers |
-| `--batch-size N` | 1 | Tiles per TAP job; results are still split per tile |
+| `--batch-size N` | 1 | Tiles per TAP job; results are still split into individual files |
 | `--tile-list FILE` | — | JSON file of tile indices to download |
 | `--tiles IDX…` | — | Download specific tile indices |
-| `--force` | off | Re-submit and overwrite tiles already on disk |
-| `--limit N` | — | Cap rows per tile (useful for testing) |
-| `--job-timeout MINUTES` | 60 | Per-job wall-clock timeout before clearing for resubmission |
+| `--force` | off | Re-submit fresh queries and overwrite tiles already on disk |
+| `--limit N` | — | Cap rows per tile — useful for testing |
+| `--job-timeout MINUTES` | 60 | Per-job timeout before clearing for resubmission |
 | `--environment NAME` | IDR | Euclid TAP environment |
 | `--output DIR` | `./output` | Root output directory |
-| `--no-progress` | off | Disable HTML progress page |
+| `--no-progress` | off | Disable the HTML progress page |
 | `--open-browser` | off | Open the progress page in a browser at startup |
-| `--verify` | — | Check manifest checksums and exit |
+| `--status` | — | Show running instances and exit (no login required) |
+| `--verify` | — | Check all manifest checksums and exit |
 | `--verbose` | off | With `--verify`: print one line per tile |
-| `--add-job TILE JOB_ID` | — | Manually register a pending TAP job in the manifest |
-| `--delete-jobs ID…` | — | Delete TAP jobs from the ESA server |
-| `--delete-jobs completed` | — | Delete all server jobs for successfully downloaded tiles |
-| `--delete-jobs pending` | — | Poll pending jobs; delete only those in a failed/aborted state and clear them from the manifest so they are resubmitted on the next run |
+| `--add-job TILE JOB_ID` | — | Manually register a TAP job ID in the manifest |
+| `--delete-jobs completed` | — | Delete server-side jobs for all successfully downloaded tiles |
+| `--delete-jobs pending` | — | Poll pending jobs; delete only failed/aborted ones and clear them from the manifest so they are resubmitted on the next run |
+| `--delete-jobs ID…` | — | Delete specific TAP job IDs from the server |
 
 ## Tile lists
 
@@ -76,13 +74,46 @@ tileharvester --tile-list config/my_tiles.json
 
 ## Resuming interrupted downloads
 
-TileHarvester is designed to be re-run safely. On each invocation it:
+TileHarvester is designed to be re-run safely after any kind of interruption — network failure, quota error, power loss, or Ctrl-C. On each invocation it:
 
-1. Skips tiles that already have a Parquet file on disk.
-2. Reuses saved TAP job IDs for tiles that were submitted but not yet retrieved, so no query is resubmitted.
-3. Repairs manifest entries where the file exists but the metadata was not saved (e.g. after a crash).
+1. **Skips** tiles that already have a Parquet file on disk.
+2. **Recovers** completed TAP jobs from a previous run before submitting anything new — results are retrieved in parallel, so a large backlog of completed jobs is cleared quickly.
+3. **Reuses** saved job IDs for tiles that were submitted but not yet retrieved. No query is resubmitted unless the job has failed or timed out.
+4. **Repairs** manifest entries where the file exists on disk but the metadata was not saved (e.g. the process was killed between the file write and the manifest write).
 
-If a job times out its ID is cleared from the manifest and a fresh query is submitted on the next run. To force a full re-download, use `--force`.
+To force a full re-download, use `--force`.
+
+## Server quota errors
+
+If the ESA server returns a quota-exceeded error, TileHarvester shuts down gracefully and saves its progress. Pending job IDs are preserved in the manifest.
+
+To clean up after a quota error:
+
+```bash
+# Check which pending jobs actually failed vs. completed successfully
+tileharvester --delete-jobs pending
+
+# Then resume — completed jobs are recovered automatically before new ones are submitted
+tileharvester --tile-list config/my_tiles.json --workers 8 --batch-size 10
+```
+
+## Progress page
+
+While a download is running, open `output/download_progress.html` in a browser.
+The page refreshes automatically every 30 seconds and shows:
+
+- A progress bar and live tile counts (completed / active / failed / skipped)
+- A searchable, filterable tile table with per-tile status, row count, file size, and job ID
+- A **Run Log** tab recording every invocation with its outcome (`completed`, `running`, `crashed`, or `failed`), runtime, and throughput statistics
+
+## Monitoring
+
+```bash
+# Check whether tileharvester is already running (no login required)
+tileharvester --status
+```
+
+The run log at `output/run_log.json` records every invocation. Runs that were interrupted without a clean exit are automatically marked `crashed` when the next run starts, based on whether the recorded PID is still alive.
 
 ## Verifying downloads
 
@@ -90,22 +121,24 @@ If a job times out its ID is cleared from the manifest and a fresh query is subm
 # Verify all tiles in the manifest
 tileharvester --verify
 
-# Verify only a specific list
-tileharvester --verify --tile-list config/euclid_tr1_b_north_v1_1.json --verbose
+# Verify only a specific subset
+tileharvester --verify --tile-list config/my_tiles.json --verbose
 ```
 
 The manifest (`output/tiles/manifest.json`) stores the SHA-256 checksum, row count, byte size, TAP job ID, and download timestamp for every tile.
 
 ## Query
 
-The default query fetches shear measurements, photometric redshifts, and morphology columns from the Euclid DR1 catalogue, with quality cuts applied:
+The default query fetches shear measurements, photometric redshifts, and morphology columns from the Euclid DR1 catalogue with quality cuts applied:
 
 - `phz_flags = 0`
-- S/N > 5
-- Valid detection quality flag
+- S/N > 5 (`flux_detection_total / fluxerr_detection_total`)
+- Valid detection quality flag (`det_quality_flag IN (0, 1, 2, 3, 512, 513, 514, 515)`)
 - `spurious_flag = 0`
 - Flux within the weak lensing magnitude range
 - `she_lensmc_weight > 0`
+
+Columns returned: `object_id`, `pointing_id`, PSF ellipticities, LensMC shape parameters, `she_lensmc_weight`, `phz_mode_1`, fluxes, `flux_radius`, `tile_index`, `patch_id_list`.
 
 The query template lives in `src/tileharvester/data/query.sql` and can be customised before installing.
 
@@ -113,16 +146,16 @@ The query template lives in `src/tileharvester/data/query.sql` and can be custom
 
 ```
 src/tileharvester/
-  _cli.py          # argument parsing and main entry point
-  _tap.py          # TAP/UWS network I/O (job submission, polling, fetch, delete)
+  _cli.py          # argument parsing, command dispatch, main entry point
+  _tap.py          # TAP/UWS network I/O (submit, poll, fetch, delete)
   _workers.py      # DownloadSession, per-tile and batch download workers
-  _progress.py     # HTML progress page and run log
+  _progress.py     # HTML progress page and run log management
   _manifest.py     # manifest load/save/verify and SHA-256 checksumming
   _config.py       # DownloadConfig dataclass
   _query.py        # ADQL query builder
   _formatting.py   # human-readable byte/duration/colour helpers
-  _exceptions.py   # public exception hierarchy
+  _exceptions.py   # TileHarvesterError hierarchy
   data/
-    query.sql                 # ADQL query template
-    progress_template.html    # HTML progress page template
+    query.sql                # ADQL query template
+    progress_template.html   # HTML progress page template
 ```
