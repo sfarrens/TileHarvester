@@ -19,7 +19,7 @@ Requires Python 3.11+ and an ESA account with access to the Euclid TAP service.
 tileharvester
 
 # Download tiles from a JSON list
-tileharvester --tile-list config/my_tiles.json
+tileharvester --tile-list tiles.json
 
 # Increase parallelism; batch multiple tiles into one TAP job
 tileharvester --workers 8 --batch-size 10
@@ -28,7 +28,7 @@ tileharvester --workers 8 --batch-size 10
 tileharvester --status
 ```
 
-Output lands in `output/tiles/tile_<index>.parquet` relative to your working directory.
+Output lands in `output/tiles/tile_<index>.parquet` relative to your working directory (override with `--output DIR`).
 A live HTML progress page is written to `output/download_progress.html` and refreshes automatically.
 
 ## Reading the data
@@ -38,6 +38,12 @@ import pyarrow.dataset as ds
 
 data  = ds.dataset("output/tiles/", format="parquet")
 table = data.to_table(columns=["she_lensmc_ra", "she_lensmc_dec", "she_lensmc_weight"])
+```
+
+For interactive exploration, [`notebooks/check_data.ipynb`](notebooks/check_data.ipynb) provides a ready-to-run Jupyter notebook covering tile availability, schema inspection, sample rows, and column statistics. Install the required dependencies with:
+
+```bash
+pip install ".[notebooks]"
 ```
 
 ## All options
@@ -55,9 +61,13 @@ table = data.to_table(columns=["she_lensmc_ra", "she_lensmc_dec", "she_lensmc_we
 | `--output DIR` | `./output` | Root output directory |
 | `--no-progress` | off | Disable the HTML progress page |
 | `--open-browser` | off | Open the progress page in a browser at startup |
-| `--status` | — | Show running instances and exit (no login required) |
+| `--status` | — | Show all running instances (PID, start time, environment, tile count) and exit — no login required |
+| `--auto-resume` | off | On a quota error: delete server jobs to free space, then resume automatically |
+| `--query FILE` | built-in | Custom ADQL query template (must contain `{limit_clause}` and `{tile_filter}` placeholders) |
 | `--verify` | — | Check all manifest checksums and exit |
-| `--verbose` | off | With `--verify`: print one line per tile |
+| `--verbose` | off | With `--verify`: print one line per tile including OK tiles |
+| `--problems` | off | With `--verify`: print only problem tiles (empty, changed, missing, pending, not downloaded) |
+| `--export-problems FILE` | — | With `--verify`: write all problem tile IDs to a JSON file in `--tile-list` format, ready for re-download |
 | `--add-job TILE JOB_ID` | — | Manually register a TAP job ID in the manifest |
 | `--delete-jobs completed` | — | Delete server-side jobs for all successfully downloaded tiles |
 | `--delete-jobs pending` | — | Poll pending jobs; delete only failed/aborted ones and clear them from the manifest so they are resubmitted on the next run |
@@ -68,8 +78,8 @@ table = data.to_table(columns=["she_lensmc_ra", "she_lensmc_dec", "she_lensmc_we
 To convert a tile list exported from the ESA SAS portal (CSV with a `tileId` column):
 
 ```bash
-th-csv-to-tile-list my_tiles.csv config/my_tiles.json
-tileharvester --tile-list config/my_tiles.json
+th-csv-to-tile-list tiles.csv tiles.json
+tileharvester --tile-list tiles.json
 ```
 
 ## Resuming interrupted downloads
@@ -85,16 +95,33 @@ To force a full re-download, use `--force`.
 
 ## Server quota errors
 
-If the ESA server returns a quota-exceeded error, TileHarvester shuts down gracefully and saves its progress. Pending job IDs are preserved in the manifest.
+If the ESA server returns a quota-exceeded error, TileHarvester shuts down gracefully and saves its progress. All pending job IDs are preserved in the manifest.
 
-To clean up after a quota error:
+### Automatic recovery
+
+Pass `--auto-resume` to handle quota errors without any manual intervention:
+
+```bash
+tileharvester --tile-list tiles.json --workers 8 --batch-size 10 --auto-resume
+```
+
+When a quota error is hit, the tool will:
+1. Stop submitting new jobs immediately
+2. Poll all pending jobs and delete any that failed
+3. Delete all completed jobs (already on disk) to free server-side storage
+4. Wait 30 s for the server to process the deletions
+5. Resume downloading from where it left off
+
+This repeats until all tiles are downloaded.
+
+### Manual recovery
 
 ```bash
 # Check which pending jobs actually failed vs. completed successfully
 tileharvester --delete-jobs pending
 
 # Then resume — completed jobs are recovered automatically before new ones are submitted
-tileharvester --tile-list config/my_tiles.json --workers 8 --batch-size 10
+tileharvester --tile-list tiles.json --workers 8 --batch-size 10
 ```
 
 ## Progress page
@@ -105,6 +132,14 @@ The page refreshes automatically every 30 seconds and shows:
 - A progress bar and live tile counts (completed / active / failed / skipped)
 - A searchable, filterable tile table with per-tile status, row count, file size, and job ID
 - A **Run Log** tab recording every invocation with its outcome (`completed`, `running`, `crashed`, or `failed`), runtime, and throughput statistics
+
+**Tiles tab** — live status for every tile in the current session:
+
+![Tiles tab](docs/images/progress_tiles.png)
+
+**Run Log tab** — history of every invocation with outcome, runtime, and throughput:
+
+![Run Log tab](docs/images/progress_run_log.png)
 
 ## Monitoring
 
@@ -121,8 +156,11 @@ The run log at `output/run_log.json` records every invocation. Runs that were in
 # Verify all tiles in the manifest
 tileharvester --verify
 
-# Verify only a specific subset
-tileharvester --verify --tile-list config/my_tiles.json --verbose
+# Verify a specific subset, showing only problem tiles
+tileharvester --verify --tile-list tiles.json --problems
+
+# Show every tile including OK ones
+tileharvester --verify --verbose
 ```
 
 The manifest (`output/tiles/manifest.json`) stores the SHA-256 checksum, row count, byte size, TAP job ID, and download timestamp for every tile.
@@ -140,7 +178,20 @@ The default query fetches shear measurements, photometric redshifts, and morphol
 
 Columns returned: `object_id`, `pointing_id`, PSF ellipticities, LensMC shape parameters, `she_lensmc_weight`, `phz_mode_1`, fluxes, `flux_radius`, `tile_index`, `patch_id_list`.
 
-The query template lives in `src/tileharvester/data/query.sql` and can be customised before installing.
+The built-in query template lives in `src/tileharvester/data/query.sql`. To use a different query at runtime without reinstalling, pass `--query`:
+
+```bash
+tileharvester --query my_query.sql --tile-list tiles.json
+```
+
+The custom file must contain two placeholders that TileHarvester injects automatically:
+
+| Placeholder | Injected value |
+|---|---|
+| `{limit_clause}` | `TOP N` when `--limit N` is set, otherwise empty |
+| `{tile_filter}` | `AND <alias>.tile_index = N` or `IN (…)` for batches |
+
+The tile filter is applied to whatever table alias resolves `tile_index` in your query — match the alias used in the built-in query (`mer_cat`) or adjust accordingly.
 
 ## Project layout
 

@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "Download and manage Euclid DR1 catalogue tiles via TAP"
 readme = "README.md"
 license = { file = "LICENSE" }
+authors = [
+    { name = "Samuel Farrens", email = "samuel.farrens@cea.fr" },
+]
 requires-python = ">=3.11"
 keywords = ["euclid", "astronomy", "weak-lensing", "tap", "catalogue"]
 classifiers = [
@@ -25,6 +28,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+notebooks = [
+    "jupyter>=1.0",
+    "pandas>=2.0",
+]
 dev = [
     "pytest>=8.0",
     "pytest-cov",

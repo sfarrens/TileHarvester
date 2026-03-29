@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import threading
+import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from ._config import DownloadConfig
 from ._exceptions import QuotaExceeded
 from ._formatting import fmt_bytes, fmt_duration
 from ._manifest import already_downloaded, load_manifest, save_manifest, sha256, verify_manifest
-from ._progress import mark_crashed_runs, open_run_log, update_run_log, write_progress_html
+from ._progress import _is_pid_running, mark_crashed_runs, open_run_log, update_run_log, write_progress_html
 from ._tap import _delete_job, _get_conn, _wait_and_fetch, fetch_all_tiles, get_job_phase, login
 from ._workers import DownloadSession, _write_parquet, download_batch, download_tile
 
@@ -110,7 +111,21 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--verbose",
         action="store_true",
-        help="With --verify: print one line per tile in addition to the summary",
+        help="With --verify: print one line per tile (including OK tiles)",
+    )
+    p.add_argument(
+        "--problems",
+        action="store_true",
+        help="With --verify: print only tiles with problems "
+             "(empty, changed, missing, pending, not downloaded) — suppresses OK tiles",
+    )
+    p.add_argument(
+        "--export-problems",
+        type=Path,
+        default=None,
+        metavar="JSON_FILE",
+        help="With --verify: write problem tile IDs (empty, changed, missing, pending, "
+             "not downloaded) to a JSON array in --tile-list format, ready for re-download",
     )
     p.add_argument(
         "--environment",
@@ -170,6 +185,22 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Show how many tileharvester instances are currently running and exit",
     )
+    p.add_argument(
+        "--query",
+        type=Path,
+        default=None,
+        metavar="SQL_FILE",
+        help="Custom ADQL query template to use instead of the built-in one. "
+             "The file must contain {limit_clause} and {tile_filter} placeholders "
+             "(see src/tileharvester/data/query.sql for the expected format).",
+    )
+    p.add_argument(
+        "--auto-resume",
+        action="store_true",
+        help="On a server quota error: automatically delete completed and failed server "
+             "jobs to free quota, then resume downloading — repeats until all tiles are "
+             "done or a non-quota failure occurs",
+    )
     return p.parse_args()
 
 
@@ -203,6 +234,8 @@ def load_tile_list(path: Path) -> list[int]:
         sys.exit(f"Error: {path} contains invalid JSON: {exc}")
     if not isinstance(tiles, list):
         sys.exit(f"Error: {path} must contain a JSON array of tile indices.")
+    if not tiles:
+        sys.exit(f"Error: {path} contains an empty list — no tiles to download.")
     return [int(t) for t in tiles]
 
 
@@ -217,7 +250,9 @@ def _cmd_verify(cfg: DownloadConfig, args: argparse.Namespace) -> None:
         tiles = load_tile_list(args.tile_list)
     elif args.tiles:
         tiles = args.tiles
-    verify_manifest(cfg.tiles_dir, cfg.manifest_path, verbose=args.verbose, tiles=tiles)
+    verify_manifest(cfg.tiles_dir, cfg.manifest_path,
+                    verbose=args.verbose, problems=args.problems,
+                    export=args.export_problems, tiles=tiles)
 
 
 def _cmd_add_job(cfg: DownloadConfig, args: argparse.Namespace) -> None:
@@ -436,6 +471,8 @@ def _recover_pending_jobs(euclid, cfg: DownloadConfig, manifest: dict) -> list[i
 
     def _fetch_job(jid: str) -> list[int]:
         tile_list = job_to_tiles[jid]
+        print(f"  Fetching {len(tile_list)} tile(s) from completed job {jid[:20]}…",
+              flush=True)
         table, timing = _wait_and_fetch(euclid, jid,
                                         job_timeout_secs=cfg.job_timeout_secs)
         is_batch = len(tile_list) > 1
@@ -501,27 +538,43 @@ def _cmd_download(
         # Repair: a tile whose parquet file exists but whose manifest entry is
         # still "pending" means a previous run wrote the file but crashed before
         # saving the manifest.  Backfill the metadata now so --verify is clean.
-        repaired: list[int] = []
+        # SHA-256 computation is parallelised across workers to avoid blocking.
+        needs_repair: list[tuple[int, Path, dict]] = []
         for tile in tiles:
             if tile in done:
                 entry = manifest_now.get(str(tile), {})
                 if isinstance(entry, dict) and entry.get("status") == "pending":
-                    path = cfg.tiles_dir / f"tile_{tile}.parquet"
+                    needs_repair.append((tile, cfg.tiles_dir / f"tile_{tile}.parquet", entry))
+
+        if needs_repair:
+            import pyarrow.parquet as pq
+
+            def _repair_meta(path: Path) -> tuple[str, int]:
+                return sha256(path), pq.read_metadata(str(path)).num_rows
+
+            print(f"Repairing {len(needs_repair)} manifest entry/entries "
+                  f"(computing checksums in parallel)…", flush=True)
+            repair_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            n_repair_workers = min(len(needs_repair), cfg.workers)
+            with ThreadPoolExecutor(max_workers=n_repair_workers) as _rpool:
+                future_to_tile = {
+                    _rpool.submit(_repair_meta, path): (tile, path, entry)
+                    for tile, path, entry in needs_repair
+                }
+                for future in as_completed(future_to_tile):
+                    tile, path, entry = future_to_tile[future]
+                    checksum, n_rows = future.result()
                     manifest_now[str(tile)] = {
                         "filename":      path.name,
-                        "sha256":        sha256(path),
-                        "rows":          None,   # row count unavailable without re-reading
+                        "sha256":        checksum,
+                        "rows":          n_rows,
                         "bytes":         path.stat().st_size,
                         "job_id":        entry.get("job_id"),
-                        "downloaded_at": datetime.now(timezone.utc).strftime(
-                            "%Y-%m-%dT%H:%M:%SZ"
-                        ),
+                        "downloaded_at": repair_now,
                         "_repaired":     True,
                     }
-                    repaired.append(tile)
-        if repaired:
             save_manifest(manifest_now, cfg.manifest_path)
-            print(f"Repaired {len(repaired)} manifest entry/entries where the file "
+            print(f"Repaired {len(needs_repair)} manifest entry/entries where the file "
                   f"existed but the manifest was still pending.")
 
         # Prompt to re-download tiles whose checksum no longer matches.
@@ -641,7 +694,8 @@ def _cmd_download(
     completed_tiles = 0
     quota_hit       = False
 
-    with ThreadPoolExecutor(max_workers=max(n_workers, 1)) as pool:
+    pool = ThreadPoolExecutor(max_workers=max(n_workers, 1))
+    try:
         if batch_size > 1:
             futures = {
                 pool.submit(download_batch, session, chunk, i + 1): chunk
@@ -672,6 +726,7 @@ def _cmd_download(
                           f"  (total so far: {total_rows:,})", flush=True)
                 except QuotaExceeded as exc:
                     print(f"\n{exc}", file=sys.stderr, flush=True)
+                    session.stop_event.set()
                     for f in futures:
                         f.cancel()
                     failed_tiles.extend(chunk)
@@ -712,6 +767,7 @@ def _cmd_download(
                           f"  (total so far: {total_rows:,})", flush=True)
                 except QuotaExceeded as exc:
                     print(f"\n{exc}", file=sys.stderr, flush=True)
+                    session.stop_event.set()
                     for f in futures_single:
                         f.cancel()
                     failed_tiles.append(tile)
@@ -725,6 +781,11 @@ def _cmd_download(
                         write_progress_html(cfg, tiles, progress_snap, start_time)
                     print(f"{prefix}  FAILED — {exc}", file=sys.stderr, flush=True)
                     failed_tiles.append(tile)
+    finally:
+        # Don't block on threads that are still retrying failed fetches — their
+        # job IDs are already saved in the manifest and will be recovered on the
+        # next run.  cancel_futures is Python 3.9+ so use wait=False instead.
+        pool.shutdown(wait=False)
 
     if quota_hit:
         _run_end      = datetime.now(timezone.utc)
@@ -740,7 +801,7 @@ def _cmd_download(
             "tiles_failed":    len(failed_tiles),
             "total_rows":      total_rows,
         })
-        sys.exit(1)
+        return True   # quota hit — caller decides whether to retry or exit
 
     # Run log — update the initial entry with final stats.
     run_end      = datetime.now(timezone.utc)
@@ -793,6 +854,118 @@ def _cmd_download(
         print(f"Failed tiles ({len(failed_tiles)}): {failed_tiles}", file=sys.stderr)
         print("Re-run the same command to retry — already-downloaded tiles "
               "are skipped automatically.", file=sys.stderr)
+    return False   # no quota error
+
+
+# ---------------------------------------------------------------------------
+# Auto-resume quota cleanup
+# ---------------------------------------------------------------------------
+
+def _auto_cleanup_quota(euclid, cfg: DownloadConfig, manifest: dict) -> int:
+    """Delete server jobs to free quota ahead of an automatic retry.
+
+    Polls all pending jobs and deletes those in a terminal-failed state,
+    clearing their manifest entries so they are resubmitted.  Then deletes
+    all completed jobs (already on disk) to maximise the freed quota.
+
+    Parameters
+    ----------
+    euclid : EuclidClass
+        Authenticated Euclid client instance.
+    cfg : DownloadConfig
+        Runtime configuration.
+    manifest : dict
+        Loaded manifest dict — updated in place.
+
+    Returns
+    -------
+    int
+        Total number of server jobs deleted.
+    """
+    conn         = _get_conn(euclid)
+    now          = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    n_deleted    = 0
+
+    # Build reverse map: job_id → tile keys
+    job_to_tiles: dict[str, list[str]] = {}
+    for tile_key, entry in manifest.items():
+        if isinstance(entry, dict) and entry.get("job_id"):
+            job_to_tiles.setdefault(entry["job_id"], []).append(tile_key)
+
+    # ------------------------------------------------------------------ #
+    # Step 1 — poll pending jobs; delete terminal-failed ones             #
+    # ------------------------------------------------------------------ #
+    pending_jids: dict[str, str] = {}
+    for entry in manifest.values():
+        if (isinstance(entry, dict)
+                and entry.get("status") == "pending"
+                and entry.get("job_id")):
+            jid = entry["job_id"]
+            if jid not in pending_jids:
+                pending_jids[jid] = ""
+
+    if pending_jids:
+        print(f"  Polling {len(pending_jids)} pending job(s)…", flush=True)
+        n_poll = min(len(pending_jids), 16)
+        with ThreadPoolExecutor(max_workers=n_poll) as pool:
+            future_to_jid = {
+                pool.submit(get_job_phase, conn, jid): jid
+                for jid in pending_jids
+            }
+            for future in as_completed(future_to_jid):
+                jid = future_to_jid[future]
+                pending_jids[jid] = future.result()
+
+        terminal_failed = {"ERROR", "ABORTED", "UNKNOWN", "UNREACHABLE"}
+        failed_jids = [jid for jid, ph in pending_jids.items()
+                       if ph in terminal_failed]
+        if failed_jids:
+            print(f"  Deleting {len(failed_jids)} failed pending job(s)…", flush=True)
+            for jid in failed_jids:
+                if _delete_job(conn, jid):
+                    for tile_key in job_to_tiles.get(jid, []):
+                        manifest.pop(tile_key, None)
+                    n_deleted += 1
+            save_manifest(manifest, cfg.manifest_path)
+
+    # ------------------------------------------------------------------ #
+    # Step 2 — delete completed jobs to free the most quota               #
+    # ------------------------------------------------------------------ #
+    seen: set[str] = set()
+    completed_jids: list[str] = []
+    for entry in manifest.values():
+        if (isinstance(entry, dict)
+                and "filename" in entry
+                and entry.get("job_id")
+                and not entry.get("job_deleted_at")):
+            jid = entry["job_id"]
+            if jid not in seen:
+                completed_jids.append(jid)
+                seen.add(jid)
+
+    if completed_jids:
+        print(f"  Deleting {len(completed_jids)} completed job(s) to free quota…",
+              flush=True)
+        for jid in completed_jids:
+            if _delete_job(conn, jid):
+                for tile_key in job_to_tiles.get(jid, []):
+                    entry = manifest.get(tile_key)
+                    if isinstance(entry, dict) and "filename" in entry:
+                        entry["job_deleted_at"] = now
+                n_deleted += 1
+        save_manifest(manifest, cfg.manifest_path)
+
+    # ------------------------------------------------------------------ #
+    # Step 3 — wait for server to process deletions                       #
+    # ------------------------------------------------------------------ #
+    wait_secs = 30
+    for remaining in range(wait_secs, 0, -1):
+        print(f"\r  Waiting {remaining:2d}s for server to process deletions…",
+              end="", flush=True)
+        time.sleep(1)
+    print(flush=True)
+
+    return n_deleted
 
 
 # ---------------------------------------------------------------------------
@@ -810,21 +983,11 @@ def _cmd_status(cfg: DownloadConfig) -> None:
     except Exception as exc:
         sys.exit(f"Error reading run log: {exc}")
 
-    def _pid_alive(pid: int | None) -> bool:
-        if pid is None:
-            return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True   # process exists but we can't signal it
-
     running, orphaned = [], []
     for e in entries:
         if e.get("status") == "running":
-            (running if _pid_alive(e.get("pid")) else orphaned).append(e)
+            pid = e.get("pid")
+            (running if pid is not None and _is_pid_running(pid) else orphaned).append(e)
 
     if running:
         n = len(running)
@@ -878,6 +1041,19 @@ def main() -> None:
         _cmd_add_job(cfg, args)
         return
 
+    if args.query:
+        if not args.query.is_file():
+            sys.exit(f"Error: query file not found: {args.query}")
+        sql = args.query.read_text()
+        for placeholder in ("{limit_clause}", "{tile_filter}"):
+            if placeholder not in sql:
+                sys.exit(
+                    f"Error: {args.query} is missing the required placeholder "
+                    f"'{placeholder}'. See src/tileharvester/data/query.sql for "
+                    f"the expected format."
+                )
+        cfg.query_file = args.query
+
     if not cfg.query_file.is_file():
         sys.exit(f"Error: query file not found: {cfg.query_file}")
 
@@ -895,7 +1071,28 @@ def main() -> None:
         else:
             tiles = fetch_all_tiles(euclid)
 
-        _cmd_download(cfg, args, euclid, tiles)
+        consecutive_empty = 0
+        while True:
+            quota_hit = _cmd_download(cfg, args, euclid, tiles)
+            if not quota_hit:
+                break
+            if not args.auto_resume:
+                sys.exit(1)
+            print("\nQuota error detected — starting auto-resume cleanup…", flush=True)
+            manifest   = load_manifest(cfg.manifest_path)
+            n_deleted  = _auto_cleanup_quota(euclid, cfg, manifest)
+            if n_deleted == 0:
+                consecutive_empty += 1
+                if consecutive_empty >= 3:
+                    sys.exit(
+                        "Auto-resume: no server jobs could be deleted in 3 consecutive "
+                        "attempts — cannot free quota automatically. Exiting."
+                    )
+                print(f"  Warning: no jobs deleted (attempt {consecutive_empty}/3). "
+                      f"Retrying anyway…", flush=True)
+            else:
+                consecutive_empty = 0
+            print("Resuming download…\n", flush=True)
 
     finally:
         euclid.logout()

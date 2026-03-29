@@ -91,6 +91,7 @@ class DownloadSession:
     progress:      dict | None = None
     launch_lock:   threading.Lock = field(default_factory=threading.Lock)
     manifest_lock: threading.Lock = field(default_factory=threading.Lock)
+    stop_event:    threading.Event = field(default_factory=threading.Event)
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +151,10 @@ def download_tile(
               f"retrieving results…", flush=True)
         _update("retrieving", job_id=saved_job_id)
     else:
+        if session.stop_event.is_set():
+            raise RuntimeError(
+                f"Tile {tile_index} not submitted — download stopped due to quota error."
+            )
         with session.launch_lock:
             saved_job_id = _submit_job_direct(session.euclid, query, job_name)
 
@@ -254,6 +259,11 @@ def download_batch(
               f"{len(tile_indices)} tiles; retrieving results…", flush=True)
         _update_all("retrieving", job_id=saved_job_id)
     else:
+        if session.stop_event.is_set():
+            raise RuntimeError(
+                f"Batch {tile_indices[0]}…{tile_indices[-1]} not submitted — "
+                f"download stopped due to quota error."
+            )
         with session.launch_lock:
             saved_job_id = _submit_job_direct(session.euclid, query, job_name)
 
